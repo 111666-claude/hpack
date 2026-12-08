@@ -128,6 +128,59 @@ def decode_integer(data: bytes | memoryview, prefix_bits: int) -> tuple[int, int
     return number, index
 
 
+def peek_integer(
+    data: bytes | memoryview,
+    prefix_bits: int,
+) -> tuple[int, int] | None:
+    """
+    Inspect a variable-length integer without requiring the whole integer to
+    be present in ``data``.
+
+    This is the fragment-aware counterpart of :func:`decode_integer`. It
+    returns ``(value, consumed)`` when the integer is fully contained in
+    ``data`` and ``None`` when more bytes are needed to finish it. Encodings
+    that exceed the implementation length limit are still treated as decoding
+    errors, exactly as in :func:`decode_integer`.
+    """
+    if prefix_bits < 1 or prefix_bits > 8:
+        msg = f"Prefix bits must be between 1 and 8, got {prefix_bits}"
+        raise ValueError(msg)
+
+    max_number = _PREFIX_BIT_MAX_NUMBERS[prefix_bits]
+    mask = (0xFF >> (8 - prefix_bits))
+
+    if len(data) == 0:
+        return None
+
+    number = data[0] & mask
+    index = 1
+    shift = 0
+
+    if number != max_number:
+        return number, 1
+
+    while True:
+        if index >= len(data):
+            # The saturated prefix expects continuation bytes that have not
+            # arrived yet.
+            return None
+
+        next_byte = data[index]
+        index += 1
+
+        if next_byte >= 128:
+            number += (next_byte - 128) << shift
+        else:
+            number += next_byte << shift
+            return number, index
+
+        shift += 7
+
+        if index > VARINT_MAX_LENGTH:  # sanity check, mirroring decode_integer
+            msg = f"Variable integer representation is too long: {bytes(data[:index])!r}"
+            raise HPACKDecodingError(msg)
+
+
 def _dict_to_iterable(header_dict: dict[bytes | str, bytes | str]) \
         -> Iterable[tuple[bytes | str, bytes | str]]:
     """
@@ -415,6 +468,32 @@ class Encoder:
         return block
 
 
+class _IncrementalBlock:
+    """
+    Mutable state of one header block being assembled from fragments.
+
+    The buffer holds only the bytes of the field currently being parsed:
+    fully decoded fields are removed from it immediately, so its size is
+    bounded by the largest single incomplete field rather than by the total
+    length of the compressed stream.
+    """
+
+    __slots__ = ("buffer", "header_count", "inflated_size", "snapshot")
+
+    def __init__(
+        self,
+        snapshot: tuple[int, int, bool, Any],
+    ) -> None:
+        self.buffer = bytearray()
+        #: HeaderTable state captured before the block's first fragment.
+        self.snapshot = snapshot
+        #: Number of actual header fields decoded in this block (excludes
+        #: table-size updates), used to enforce the update-position rule.
+        self.header_count = 0
+        #: Running decompressed-size budget for the block.
+        self.inflated_size = 0
+
+
 class Decoder:
     """
     An HPACK decoder object.
@@ -465,6 +544,10 @@ class Decoder:
         #: to confirm that it fits in this size.
         self.max_allowed_table_size = self.header_table.maxsize
 
+        #: State of the header block currently fed through the incremental
+        #: entry point, or ``None`` between blocks.
+        self._incremental_block: _IncrementalBlock | None = None
+
     @property
     def header_table_size(self) -> int:
         """
@@ -490,9 +573,46 @@ class Decoder:
                   HPACK-encoded headers, in the order they were decoded.
         :raises HPACKDecodingError: If an error is encountered while decoding
                                     the header block.
+
+        A failed block leaves the compression context (the dynamic table and
+        its size) exactly as it was before the call, so the decoder can be
+        reused for the next block.
         """
         log.debug("Decoding %s", data)
 
+        # Snapshot the compression context before touching it. A malformed
+        # header block must not leave the dynamic table (or its size) in a
+        # partially updated state, so on any error we restore the snapshot and
+        # the decoder remains usable with the context it had before this call.
+        table_state = self.header_table.snapshot()
+
+        try:
+            headers = self._decode_header_block(data)
+        except BaseException:
+            # Roll back every context change (dynamic entries and table size)
+            # performed while decoding the rejected header block.
+            self.header_table.restore(table_state)
+            raise
+
+        try:
+            return [_unicode_if_needed(h, raw) for h in headers]
+        except UnicodeDecodeError as err:
+            # The block itself was valid, but the caller asked for a Unicode
+            # representation that the byte strings do not support. This is not
+            # an HPACK-level failure and must not alter the compression
+            # context, so no rollback is performed here.
+            msg = "Unable to decode headers as UTF-8"
+            raise HPACKDecodingError(msg) from err
+
+    def _decode_header_block(self, data: bytes) -> list[HeaderTuple]:
+        """
+        Walks a complete HPACK header block and returns the decoded headers as
+        raw byte tuples, in wire order.
+
+        Every mutation of the header table performed here is provisional: the
+        caller is responsible for snapshotting the table beforehand and
+        restoring that snapshot if this method raises.
+        """
         data_mem = memoryview(data)
         headers: list[HeaderTuple] = []
         data_len = len(data)
@@ -553,11 +673,364 @@ class Decoder:
         # remote peer hasn't actually done that.
         self._assert_valid_table_size()
 
+        return headers
+
+    # ------------------------------------------------------------------
+    # Incremental (fragmented) header block decoding
+    # ------------------------------------------------------------------
+
+    def decode_chunk(
+        self,
+        data: bytes | bytearray | memoryview,
+        raw: bool = False,
+        *,
+        final: bool = False,
+    ) -> list[HeaderTuple]:
+        """
+        Feed a single fragment (chunk) of a header block that arrives in
+        multiple byte fragments.
+
+        HPACK does not care about the boundaries between fragments: a fragment
+        may split a variable-length integer or a Huffman-encoded string. This
+        method buffers only the bytes of the field that is currently incomplete
+        and decodes every field that has become fully available, returning the
+        newly completed headers in wire order (converted to ``str`` unless
+        ``raw`` is ``True``). Fields that are still incomplete are never
+        returned early.
+
+        Feed all fragments of one block in order and then call
+        :meth:`finish_block` to mark the block complete (or pass ``final=True``
+        together with the last fragment). The compression context (dynamic
+        table, table size and limits) is shared with :meth:`decode` and with
+        subsequent blocks, so a second block can refer to entries added by the
+        first.
+
+        If a fragment (or the finalization) raises, the entire block is
+        rejected: every table/context change made while decoding it is rolled
+        back to the state at the start of the block, the partial buffer is
+        discarded, and the decoder remains usable for the next block.
+
+        :param data: A byte fragment of the current header block.
+        :param raw: (optional) Whether to return the headers as tuples of raw
+                    byte strings or decode them as UTF-8 first.
+        :param final: (optional) If ``True``, finalize the block after feeding
+                      this fragment, raising on a truncated trailing field.
+        :returns: The headers that became complete while processing this
+                  fragment.
+        :raises HPACKDecodingError: If the fragment contains an invalid
+                                    encoding, an invalid index, an invalid
+                                    table size update, or the header list
+                                    exceeds ``max_header_list_size``.
+        """
+        return self._stream_feed(data, raw=raw, final=final)
+
+    def feed(
+        self,
+        data: bytes | bytearray | memoryview,
+        raw: bool = False,
+    ) -> list[HeaderTuple]:
+        """
+        Streaming-style alias for :meth:`decode_chunk`.
+
+        Feed a fragment of the current header block and receive the headers
+        completed by it. Call :meth:`finish_block` once all fragments have
+        been fed.
+        """
+        return self.decode_chunk(data, raw=raw)
+
+    def decode_incremental(
+        self,
+        data: bytes | bytearray | memoryview | Iterable[bytes | bytearray | memoryview],
+        raw: bool = False,
+        *,
+        final: bool = False,
+    ) -> list[HeaderTuple]:
+        """
+        Reusable incremental header-block decoding entry point.
+
+        Supports two usage styles:
+
+        * One fragment per call -- pass a single bytes-like fragment for each
+          chunk and accumulate the returned headers, then call
+          :meth:`finish_block`. Pass ``final=True`` together with the last
+          fragment to feed it and close the block in a single call.
+        * All fragments at once -- pass an iterable of byte fragments (for
+          example a list or generator of chunks). The fragments are fed in
+          order, the block is finalized, and the complete ordered header list
+          is returned, exactly as :meth:`decode` would for the reassembled
+          block.
+
+        The decoder keeps its compression context across calls and across
+        blocks.
+        """
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            produced = self.decode_chunk(data, raw=raw)
+            if final:
+                self.finish_block(raw=raw)
+            return produced
+        return self.decode_chunks(data, raw=raw)
+
+    def decode_chunks(
+        self,
+        chunks: Iterable[bytes | bytearray | memoryview],
+        raw: bool = False,
+    ) -> list[HeaderTuple]:
+        """
+        Decode one header block whose bytes arrive as an iterable of fragments.
+
+        This is the fragment-aware equivalent of :meth:`decode`: the fragments
+        may split any encoding element, and the returned header order,
+        ``raw``/text result and resulting dynamic table are identical to
+        decoding the concatenation of ``chunks`` with :meth:`decode`.
+
+        The decoder context is reused, so calling this again for a following
+        block lets that block reference dynamic-table entries created here.
+        """
+        if isinstance(chunks, (bytes, bytearray, memoryview)):
+            chunks = (chunks,)
+        headers: list[HeaderTuple] = []
+        for chunk in chunks:
+            headers.extend(self.decode_chunk(chunk, raw=raw))
+        self.finish_block(raw=raw)
+        return headers
+
+    def finish_block(self, raw: bool = False) -> list[HeaderTuple]:  # noqa: ARG002
+        """
+        Mark the current fragmented header block as complete.
+
+        The ``raw`` flag is accepted for signature symmetry with
+        :meth:`decode_chunk`; complete fields have already been converted
+        (or returned as raw bytes) when they were delivered.
+
+        Raises :class:`HPACKDecodingError` if bytes of an unfinished field
+        remain buffered (that is, the block was truncated), and performs the
+        same final table-size validation as :meth:`decode`. On success the
+        block's table changes are committed and the incremental session is
+        closed; the returned list is empty because complete fields were
+        already delivered by :meth:`decode_chunk` / :meth:`feed`.
+
+        On failure the block is rolled back and the decoder is reset for a
+        fresh block.
+        """
+        block = self._incremental_block
+        if block is None:
+            # No fragmented block is open; still run the end-of-block table
+            # size check so behaviour stays aligned with decode().
+            self._assert_valid_table_size()
+            return []
+
         try:
-            return [_unicode_if_needed(h, raw) for h in headers]
-        except UnicodeDecodeError as err:
-            msg = "Unable to decode headers as UTF-8"
-            raise HPACKDecodingError(msg) from err
+            self._finish_incremental_block(block)
+        except BaseException:
+            self._abort_incremental_block(block)
+            raise
+
+        self._incremental_block = None
+        return []
+
+    #: Alias for :meth:`finish_block`, for callers that prefer stream naming.
+    end_block = finish_block
+
+    #: Additional common names for the fragment-feed entry point.
+    decode_fragment = decode_chunk
+    push = decode_chunk
+
+    #: Alias for :meth:`finish_block` for callers using ``feed``/``finish``
+    #: stream naming directly on the decoder.
+    finish = finish_block
+
+    #: Alias for the all-fragments entry point under a streaming name.
+    decode_stream = decode_incremental
+
+    def _stream_feed(
+        self,
+        data: bytes | bytearray | memoryview,
+        *,
+        raw: bool,
+        final: bool,
+    ) -> list[HeaderTuple]:
+        block = self._incremental_block
+        if block is None:
+            # A new block starts here: snapshot the context so a failure can
+            # roll the whole block back.
+            block = _IncrementalBlock(self.header_table.snapshot())
+            self._incremental_block = block
+
+        produced: list[HeaderTuple] = []
+        try:
+            block.buffer.extend(data)
+            self._drain_incremental_buffer(block, produced, raw)
+            if final:
+                self._finish_incremental_block(block)
+                self._incremental_block = None
+        except BaseException:
+            self._abort_incremental_block(block)
+            raise
+        return produced
+
+    def _drain_incremental_buffer(
+        self,
+        block: _IncrementalBlock,
+        produced: list[HeaderTuple],
+        raw: bool,
+    ) -> None:
+        """
+        Parse every complete field currently held in the block buffer.
+
+        The buffer is never allowed to accumulate more than the bytes of the
+        field currently being assembled: each consumed field is removed from
+        the front of the buffer immediately.
+        """
+        while block.buffer:
+            needed = self._field_wire_length(memoryview(block.buffer))
+            if needed is None or len(block.buffer) < needed:
+                # The next field spans fragments that have not arrived yet.
+                return
+
+            view = memoryview(block.buffer)
+            header, consumed = self._parse_incremental_field(view, block)
+            # Drop the memoryview export before rebinding the buffer.
+            del view
+
+            if consumed <= 0 or consumed > len(block.buffer):
+                msg = "Unable to decode HPACK header block from buffered data"
+                raise HPACKDecodingError(msg)
+
+            # Remove the consumed field; only the not-yet-complete tail stays.
+            block.buffer = block.buffer[consumed:]
+
+            if header is not None:
+                block.header_count += 1
+                block.inflated_size += table_entry_size(header[0], header[1])
+
+                if block.inflated_size > self.max_header_list_size:
+                    msg = (
+                        f"A header list larger than {self.max_header_list_size} "
+                        "has been received"
+                    )
+                    raise OversizedHeaderListError(msg)
+
+                produced.append(_unicode_if_needed(header, raw))
+
+    def _parse_incremental_field(
+        self,
+        data: memoryview,
+        block: _IncrementalBlock,
+    ) -> tuple[HeaderTuple | None, int]:
+        """
+        Dispatch one fully buffered field using the same decoders as
+        :meth:`_decode_header_block`.
+        """
+        current = data[0]
+        indexed = bool(current & 0x80)
+        literal_index = bool(current & 0x40)
+        encoding_update = bool(current & 0x20)
+
+        if indexed:
+            return self._decode_indexed(data)
+        if literal_index:
+            return self._decode_literal_index(data)
+        if encoding_update:
+            # A context update is forbidden after any actual header in the
+            # same block.
+            if block.header_count:
+                msg = "Table size update not at the start of the block"
+                raise HPACKDecodingError(msg)
+            return None, self._update_encoding_context(data)
+        return self._decode_literal_no_index(data)
+
+    def _field_wire_length(self, buf: memoryview) -> int | None:
+        """
+        Return the total wire length of the next field in ``buf`` when all of
+        its length declarations are readable, or ``None`` when more fragments
+        are needed.
+
+        The returned length covers the whole field (prefix integer, any indexed
+        name integer, literal name/value length integers and payloads), so the
+        caller can tell whether the complete field is buffered.
+        """
+        first = buf[0]
+
+        if first & 0x80:
+            integer = peek_integer(buf, 7)
+            return None if integer is None else integer[1]
+
+        if first & 0x40:
+            return self._literal_field_wire_length(buf, should_index=True)
+
+        if first & 0x20:
+            integer = peek_integer(buf, 5)
+            return None if integer is None else integer[1]
+
+        return self._literal_field_wire_length(buf, should_index=False)
+
+    def _literal_field_wire_length(
+        self,
+        buf: memoryview,
+        *,
+        should_index: bool,
+    ) -> int | None:
+        first = buf[0]
+
+        if should_index:
+            indexed_name = first & 0x3F
+            name_prefix_bits = 6
+        else:
+            indexed_name = first & 0x0F
+            name_prefix_bits = 4
+
+        # The total length is only known once every length declaration and
+        # payload referenced by the field is present in ``buf``; otherwise
+        # the caller keeps buffering fragments.
+        total: int | None = None
+
+        if indexed_name:
+            # The name is referenced from a table: its prefix integer starts
+            # at the first byte of the field.
+            name_integer = peek_integer(buf, name_prefix_bits)
+            if name_integer is not None:
+                _, name_integer_length = name_integer
+                value_integer = peek_integer(buf[name_integer_length:], 7)
+                if value_integer is not None:
+                    value_length, value_integer_length = value_integer
+                    total = (
+                        name_integer_length + value_integer_length + value_length
+                    )
+            return total
+
+        # Literal name: the representation byte is followed by the name length
+        # integer (7-bit prefix; the top bit carries the Huffman flag).
+        name_integer = peek_integer(buf[1:], 7)
+        if name_integer is not None:
+            name_length, name_integer_length = name_integer
+            name_bytes_end = 1 + name_integer_length + name_length
+
+            # The declared name payload may itself still be arriving.
+            if len(buf) >= name_bytes_end:
+                value_integer = peek_integer(buf[name_bytes_end:], 7)
+                if value_integer is not None:
+                    value_length, value_integer_length = value_integer
+                    total = name_bytes_end + value_integer_length + value_length
+
+        return total
+
+    def _finish_incremental_block(self, block: _IncrementalBlock) -> None:
+        if block.buffer:
+            # Bytes remain that do not form a complete field: the block ended
+            # in the middle of an integer or string.
+            msg = "Truncated header block"
+            raise HPACKDecodingError(msg)
+
+        # Same end-of-block validation as decode(): catch a table size that
+        # exceeds the maximum the peer is allowed to use.
+        self._assert_valid_table_size()
+
+    def _abort_incremental_block(self, block: _IncrementalBlock) -> None:
+        # Roll the compression context back to the state captured when the
+        # rejected block started and drop the session so the next fragment
+        # begins a fresh block.
+        self.header_table.restore(block.snapshot)
+        self._incremental_block = None
 
     def _assert_valid_table_size(self) -> None:
         """
@@ -675,3 +1148,170 @@ class Decoder:
         )
 
         return header, total_consumed
+
+
+class IncrementalDecoder:
+    """
+    A stateful, reusable incremental HPACK header-block decoder.
+
+    This is a small streaming-friendly facade over :class:`Decoder` for the
+    case where a header block arrives as an arbitrary sequence of byte
+    fragments (for example across HTTP/2 HEADERS/CONTINUATION boundaries or
+    network reads). Fragments may split variable-length integers and
+    Huffman strings.
+
+    Two equivalent usage styles are supported:
+
+    .. code-block:: python
+
+        # Style 1: collect the headers returned by each fragment.
+        decoder = IncrementalDecoder()
+        headers = []
+        for fragment in fragments:
+            headers.extend(decoder.feed(fragment))
+        decoder.finish()  # validates that the block was complete
+
+        # Style 2: buffer the block and take the full list at the end.
+        decoder = IncrementalDecoder()
+        for fragment in fragments:
+            decoder.feed(fragment)
+        headers = decoder.finish()
+
+    The compression context (dynamic table, table size and limits) is kept
+    for the lifetime of the object, so consecutive header blocks share it.
+    A malformed block raises the usual :mod:`hpack.exceptions` exception and
+    rolls the dynamic table back to the state at the start of that block, so
+    the decoder can immediately be reused for the next block.
+
+    :param max_header_list_size: Maximum decompressed header-list size, see
+                                 :class:`Decoder`. Ignored when ``decoder``
+                                 is supplied.
+    :param decoder: An existing :class:`Decoder` to drive. Supplying one
+                    lets the incremental entry share its context with
+                    direct :meth:`Decoder.decode` calls.
+    :param raw: Default value for the ``raw`` argument of :meth:`feed` and
+                :meth:`finish`.
+    """
+
+    def __init__(
+        self,
+        max_header_list_size: int = DEFAULT_MAX_HEADER_LIST_SIZE,
+        *,
+        decoder: Decoder | None = None,
+        raw: bool = False,
+    ) -> None:
+        self.decoder = decoder if decoder is not None else Decoder(
+            max_header_list_size=max_header_list_size,
+        )
+        self._raw_default = raw
+        self._block_headers: list[HeaderTuple] = []
+
+    @property
+    def header_table(self) -> HeaderTable:
+        """The shared HPACK header table."""
+        return self.decoder.header_table
+
+    @property
+    def max_header_list_size(self) -> int:
+        return self.decoder.max_header_list_size
+
+    @max_header_list_size.setter
+    def max_header_list_size(self, value: int) -> None:
+        self.decoder.max_header_list_size = value
+
+    @property
+    def max_allowed_table_size(self) -> int:
+        return self.decoder.max_allowed_table_size
+
+    @max_allowed_table_size.setter
+    def max_allowed_table_size(self, value: int) -> None:
+        self.decoder.max_allowed_table_size = value
+
+    @property
+    def header_table_size(self) -> int:
+        return self.decoder.header_table_size
+
+    @header_table_size.setter
+    def header_table_size(self, value: int) -> None:
+        self.decoder.header_table_size = value
+
+    @property
+    def headers(self) -> list[HeaderTuple]:
+        """
+        All headers decoded from the block currently being assembled, in
+        wire order (as converted by the ``raw`` setting of each feed).
+        """
+        return list(self._block_headers)
+
+    def feed(
+        self,
+        data: bytes | bytearray | memoryview,
+        raw: bool | None = None,
+    ) -> list[HeaderTuple]:
+        """
+        Feed one fragment of the current header block.
+
+        Returns the headers that became complete in this fragment. Complete
+        fields are also accumulated internally for :meth:`finish`.
+        """
+        if raw is None:
+            raw = self._raw_default
+        produced = self.decoder.decode_chunk(data, raw=raw)
+        self._block_headers.extend(produced)
+        return produced
+
+    def decode(
+        self,
+        data: bytes | bytearray | memoryview,
+        raw: bool | None = None,
+    ) -> list[HeaderTuple]:
+        """Alias for :meth:`feed`."""
+        return self.feed(data, raw=raw)
+
+    def decode_chunk(
+        self,
+        data: bytes | bytearray | memoryview,
+        raw: bool | None = None,
+    ) -> list[HeaderTuple]:
+        """Alias for :meth:`feed`."""
+        return self.feed(data, raw=raw)
+
+    def finish(self, raw: bool | None = None) -> list[HeaderTuple]:
+        """
+        End the current block, validate its completeness and table size, and
+        return the full ordered list of headers decoded from it.
+
+        The accumulated list is cleared, so the decoder is ready for the next
+        block while keeping the dynamic-table context. On error the block is
+        rolled back and the accumulated list is discarded.
+        """
+        if raw is None:
+            raw = self._raw_default
+        try:
+            self.decoder.finish_block(raw=raw)
+        except BaseException:
+            self._block_headers = []
+            raise
+        headers = self._block_headers
+        self._block_headers = []
+        return headers
+
+    def end(self, raw: bool | None = None) -> list[HeaderTuple]:
+        """Alias for :meth:`finish`."""
+        return self.finish(raw=raw)
+
+    def decode_chunks(
+        self,
+        chunks: Iterable[bytes | bytearray | memoryview],
+        raw: bool = False,
+    ) -> list[HeaderTuple]:
+        """
+        Decode one block given as an iterable of fragments and return its
+        complete header list.
+        """
+        return self.decoder.decode_chunks(chunks, raw=raw)
+
+
+# Common alternative names for the streaming facade.
+StreamingDecoder = IncrementalDecoder
+ChunkedDecoder = IncrementalDecoder

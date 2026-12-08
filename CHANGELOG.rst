@@ -10,6 +10,15 @@ dev
 
 **API Changes (Backward Compatible)**
 
+- Added reusable incremental (fragmented) HPACK header-block decoding:
+  :meth:`hpack.Decoder.decode_chunk` / :meth:`hpack.Decoder.decode_incremental`
+  feed arbitrary byte fragments (including splits inside variable-length
+  integers and Huffman strings), :meth:`hpack.Decoder.decode_chunks` decodes a
+  block from an iterable of fragments, and :meth:`hpack.Decoder.finish_block`
+  closes a fragmented block. The new :class:`hpack.IncrementalDecoder` facade
+  provides a stateful ``feed``/``finish`` stream API. A failed block rolls its
+  dynamic-table changes back so subsequent blocks are unaffected.
+
 **Bugfixes**
 
 
